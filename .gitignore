@@ -1,0 +1,12 @@
+.venv/
+.browser-profile*/
+*cookie*.json
+output/
+.output/
+.DS_Store
+logs/
+__pycache__/
+.pytest_cache/
+video_jobs/
+exports/
+assets/tessdata/
