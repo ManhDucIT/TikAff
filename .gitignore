@@ -1,8 +1,8 @@
 .venv/
+.tools/whisper/
 .browser-profile*/
 *cookie*.json
 output/
-.output/
 .DS_Store
 logs/
 __pycache__/

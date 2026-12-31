@@ -80,6 +80,7 @@ Tool chỉ lấy intro và outro của job hiện tại. Preview vẫn dùng đ�
 - Với clip dài, có thể chọn một đoạn trọn câu bằng `start_ms` và `end_ms` trong catalog của job. Xem mẫu bên dưới. Mốc thời gian tính từ đầu clip gốc.
 - Với clip chỉ có cử chỉ, đặt `use_original_audio` là `false` và chuẩn bị lời nói tương ứng trong `intro_speech` hoặc `outro_speech`. Khi đó tool tạo lời Hoài My cho đoạn đó. Chỉ dùng với clip không mấp máy môi theo thoại.
 - Nếu muốn thêm nhạc nền, đặt một file bạn có quyền sử dụng trong `video_jobs/<id>/01_input/music/`. Cả preview và final đều dựng được khi thư mục nhạc trống.
+- Renderer cân mức giọng của intro, thân bài và outro theo độ to đo được. Nhạc nền hạ nhẹ khi có lời. MP4 đặt mục tiêu −14 LUFS, rồi kiểm tra lại loudness và true peak sau khi mã hóa. Xem `audio_mix` trong `quality_report.json` để biết mức từng phần.
 
 ```json
 {
@@ -107,7 +108,7 @@ python main.py video render --product "$PRODUCT_ID" --preview --voice edge
 
 Lệnh `approve` in lời thoại toàn video theo thứ tự, kèm clip và ảnh tương ứng. Bản đọc dễ xem cũng nằm trong `video_jobs/<id>/review-preview.md` hoặc `review-final.md`. Với clip giữ tiếng gốc, hãy nghe clip và so với lời tham chiếu hiển thị. Kiểm tra xong rồi nhập `DUYET`. Lệnh render với `--voice edge` dùng Hoài My cho thân bài, gửi lời đã duyệt đến Edge TTS qua Internet và không yêu cầu API key. Giọng mặc định của job mới cũng là Hoài My. Lời của intro và outro dùng audio gốc nếu catalog đã chọn như vậy.
 
-Nếu muốn dùng giọng tái tạo từ intro, cài thêm `python -m pip install -r requirements-avatar-voice.txt` và thay `--voice edge` bằng `--voice avatar`. Cần cặp avatar có thoại gốc và mô hình VieNeu. Việc tổng hợp giọng chạy trên máy, có thể đặt `HF_HUB_OFFLINE=1` khi đã tải đủ tệp mô hình. Job kệ gia vị đã lưu cấu hình giọng avatar, vì vậy hãy giữ `--voice edge` nếu muốn chủ động chọn Hoài My.
+Nếu muốn dùng giọng tái tạo từ intro, cài thêm `python -m pip install -r requirements-avatar-voice.txt` và thay `--voice edge` bằng `--voice avatar`. Cần cặp avatar có thoại gốc, mô hình VieNeu và Whisper cục bộ. Cài Whisper chung tại `.tools/whisper/` theo README rồi chạy `python main.py video doctor` để kiểm tra. Việc tổng hợp giọng chạy trên máy, có thể đặt `HF_HUB_OFFLINE=1` khi đã tải đủ tệp mô hình.
 
 MP4 nằm ở `exports/<id>/vNNN/preview.mp4`. Cùng thư mục có `cover.jpg`, `subtitles.srt`, `subtitles.vtt`, `subtitles.ass`, voice thân bài, `narration.wav` cho toàn video, timeline và báo cáo kiểm tra. Mỗi lần render thành công được lưu thành phiên bản riêng. Xem `quality_report.json` để biết thời lượng thân bài và các mã ảnh dùng trong video.
 
@@ -127,7 +128,7 @@ python main.py video render --product "$PRODUCT_ID" --final \
   --reuse-voice-from "exports/$PRODUCT_ID/vNNN"
 ```
 
-Thay `vNNN` bằng phiên bản đã xem và vẫn cần chạy `approve --final` trước. Kết quả là `exports/<id>/vNNN/final.mp4`. Video dọc 1080 × 1920, 30 FPS. Thân bài dài theo lời đọc, hook xuất hiện ở cảnh sản phẩm đầu tiên và phụ đề avatar đặt riêng ở khoảng 78% chiều cao khung hình.
+Thay `vNNN` bằng phiên bản đã xem và vẫn cần chạy `approve --final` trước. Kết quả là `exports/<id>/vNNN/final.mp4`. Video dọc 1080 × 1920, 30 FPS. Thân bài dài theo lời đọc, phụ đề avatar đặt ở khoảng 78% chiều cao khung hình. Hook xuất hiện ở cảnh sản phẩm đầu tiên nếu không lặp lời intro hoặc lời mở đầu thân bài. Đặt `"hook": ""` trong storyboard nếu chỉ muốn hiển thị phụ đề.
 
 ## Khi cần sửa hoặc chạy lại
 

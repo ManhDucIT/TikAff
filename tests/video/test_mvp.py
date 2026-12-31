@@ -79,6 +79,25 @@ def test_avatar_reference_requires_actual_product_image():
     assert validate(story,manifest) is story
 
 
+def test_avatar_reference_rejects_audio_only_tail_and_preserves_image(tmp_path):
+    from PIL import Image
+    from video_studio import media
+
+    source, target = tmp_path/'intro.mp4', tmp_path/'outro_start_frame.png'
+    media.ff('-f','lavfi','-i','color=blue:s=64x64:r=24:d=1',
+             '-f','lavfi','-i','anullsrc=r=48000:d=1.04','-c:v','libx264','-c:a','aac',source)
+    with pytest.raises(ValueError,match='ngoài luồng hình'):
+        media.extract_reference_frame(source,target,1000)
+    assert not target.exists()
+    media.extract_reference_frame(source,target,900)
+    with Image.open(target) as frame:
+        frame.verify()
+    previous = target.read_bytes()
+    with pytest.raises(ValueError,match='Không có frame'):
+        media.extract_reference_frame(source,target,999)
+    assert target.read_bytes() == previous
+
+
 def test_job_avatar_uses_approved_trim_window(tmp_path, monkeypatch):
     from video_studio import avatar
     clip = tmp_path / 'intro.mp4'
@@ -284,3 +303,67 @@ def test_outro_review_flags_a_changed_opening_even_with_matching_ending():
     assert outro_needs_listening(
         expected, 'Đo cho gì nữa, rồi chỗ đặt kệ, rồi chọn dinh ngay một chiếc kệ vừa bếp nhá!')
     assert not outro_needs_listening(expected, expected.replace(',', '').upper())
+
+
+def test_hook_matching_ignores_punctuation_and_keeps_distinct_titles():
+    from video_studio.speech import hook_repeats_dialogue
+
+    intro = 'Chai lọ chiếm chỗ trên mặt bếp? Xem kệ gia vị này xếp chúng lên từng tầng nhé.'
+    assert hook_repeats_dialogue('Chai lo chiem cho trên mat bêp? Kê gia vi nay xêp chung len tung tâng.', intro)
+    assert hook_repeats_dialogue('Chai lọ chiếm chỗ trên mặt bếp?', intro)
+    assert not hook_repeats_dialogue('So sánh kệ 2 và 3 tầng', intro)
+    assert not hook_repeats_dialogue('Kệ gia vị', intro)
+
+
+def test_empty_hook_allows_caption_only_export(tmp_path):
+    import pysubs2
+    from video_studio.audio import subtitles
+
+    story = Storyboard.model_validate(dict(product_id='p1',hook='',
+        scenes=[dict(speech='Xem kệ.',assets=['P001'])]))
+    subtitles(tmp_path,[([['Xem',0,150],['kệ.',150,300]],False)],story.hook)
+    events = pysubs2.load(str(tmp_path/'subtitles.ass'))
+    assert [(event.style,event.text) for event in events] == [('Default','Xem kệ.')]
+
+
+def test_whisper_works_without_job_cache(tmp_path, monkeypatch):
+    from video_studio import speech
+
+    tools = tmp_path/'.tools'/'whisper'
+    tools.mkdir(parents=True)
+    executable = tools/'whisper-cli'
+    model = tools/'ggml-small-q5_1.bin'
+    executable.touch()
+    model.touch()
+    monkeypatch.setattr(speech,'WHISPER_HOME',tools)
+    monkeypatch.setattr(speech.shutil,'which',lambda _: None)
+    settings = speech.local_aligner(None,tmp_path/'video_jobs/cache/whisper')
+    assert settings['exe'] == str(executable.resolve())
+    assert settings['model'] == str(model.resolve())
+
+
+def test_master_levels_quiet_dialogue_and_keeps_background_audible(tmp_path):
+    import numpy as np
+    import soundfile as sf
+    from video_studio import media
+
+    samples = np.arange(2*media.AUDIO_RATE)/media.AUDIO_RATE
+    tone = np.sin(2*np.pi*430*samples)
+    narration, music = tmp_path/'speech.wav', tmp_path/'bed.wav'
+    speech = np.concatenate((.018*tone,.18*tone))
+    sf.write(narration,np.column_stack((speech,speech)),media.AUDIO_RATE)
+    bed = .012*np.sin(2*np.pi*260*samples)
+    sf.write(music,np.column_stack((bed,bed)),media.AUDIO_RATE)
+    sections = [('intro',0,60),('body',60,60)]
+    voice, voice_report = media.prepare_mix(tmp_path,narration,sections,None,4)
+    assert 'music_mix' not in voice_report
+    for start in (0,2):
+        levels = media.measure_audio(voice,filters=f'atrim=start={start}:duration=2')
+        assert levels['loudness_lufs'] == pytest.approx(media.VOICE_LUFS,abs=.5)
+    mix, report = media.prepare_mix(tmp_path,narration,sections,music,4)
+    assert -29 < report['music_mix']['ducked_lufs'] < -22
+    mastered = tmp_path/'mastered.m4a'
+    media.ff('-i',mix,'-af',media.mastering_filter(mix),'-c:a','aac',mastered)
+    measured = media.measure_audio(mastered)
+    assert measured['loudness_lufs'] == pytest.approx(media.FINAL_LUFS,abs=1)
+    assert measured['true_peak_dbtp'] <= -1

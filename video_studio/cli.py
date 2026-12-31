@@ -69,7 +69,7 @@ def script_review(story, manifest, pair, *, recognized_outro=None):
     assets = {item['id']:item for item in manifest['assets']}
     clips = {clip['type']:clip for clip in pair}
     lines = [f"# Kịch bản video — {manifest.get('title') or story.product_id}", '',
-             f'**Hook trên màn hình:** {story.hook}', '']
+             f'**Hook trên màn hình:** {story.hook.strip() or "Tắt"}', '']
 
     def add_avatar(kind, title):
         lines.extend([f'## {title}', ''])
@@ -232,7 +232,8 @@ def render(job, preview, voice_mode=None, reuse_voice_from=None):
             avatar_analysis = {}
             aligner = speech_timing.local_aligner(voice_settings.get('alignment'), JOBS/'cache'/'whisper')
             if not aligner and voice_mode == 'avatar' and not reuse_voice_from:
-                raise ValueError('Cần Whisper cục bộ để căn phụ đề và đo nhịp giọng avatar. Xem mục Dùng giọng avatar trong README.')
+                raise ValueError('Thiếu whisper-cli hoặc ggml-small-q5_1.bin trong .tools/whisper/. '
+                                 'Xem mục Dùng giọng avatar trong README.')
             for clip in pair:
                 original = avatar.clip_path(job,clip)
                 speech = clip['transcript'] if clip['use_original_audio'] else getattr(story,clip['type']+'_speech')
@@ -367,11 +368,21 @@ def render(job, preview, voice_mode=None, reuse_voice_from=None):
             shutil.copyfile(wav,destination/'narration.wav')
             body_end = round((offset_frames+body_frames)*1000/media.FPS)
             hook_end = min(offset+3000, body_end)
-            audio.subtitles(destination,caption_groups,story.hook,hook_start=offset,hook_end=hook_end,
+            intro_analysis = avatar_analysis.get('intro',{})
+            actual_intro = ' '.join(row[0] for row in intro_analysis.get('words',[]))
+            opening_body = ' '.join(word for word,start,_ in rows if start+offset < hook_end)
+            repeated_hook = speech_timing.hook_repeats_dialogue(
+                story.hook, story.intro_speech if bookends else '', actual_intro, opening_body)
+            hook = '' if repeated_hook else story.hook.strip()
+            audio.subtitles(destination,caption_groups,hook,hook_start=offset,hook_end=hook_end,
                             avatar_windows=avatar_windows)
             shutil.copyfile(destination/'subtitles.ass',work/'subtitles.ass')
             final = destination/('preview.mp4' if preview else 'final.mp4')
-            media.assemble(work,clips,wav,total,'subtitles.ass',music,final)
+            dialogue_sections = [('body',offset_frames,body_frames)]
+            if bookends:
+                dialogue_sections.insert(0,('intro',0,offset_frames))
+                dialogue_sections.append(('outro',offset_frames+body_frames,bookends[1][-1]))
+            mix_report = media.assemble(work,clips,wav,total,'subtitles.ass',music,final,dialogue_sections)
             result = media.probe(final)
             video = next(s for s in result['streams'] if s['codec_type']=='video')
             sound = next(s for s in result['streams'] if s['codec_type']=='audio')
@@ -382,8 +393,10 @@ def render(job, preview, voice_mode=None, reuse_voice_from=None):
                 raise ValueError('MP4 không đạt kiểm tra định dạng hoặc thời lượng.')
             media.ff('-i',final,'-f','null','-')
             levels = media.measure_audio(final)
-            if levels['loudness_lufs'] < -45 or levels['true_peak_dbtp'] > -1:
-                raise ValueError('Âm thanh quá nhỏ hoặc peak vượt ngưỡng.')
+            if (abs(levels['loudness_lufs']-media.FINAL_LUFS) > 1.5
+                    or levels['true_peak_dbtp'] is None or levels['true_peak_dbtp'] > -1):
+                raise ValueError(f'Mức âm MP4 ngoài ngưỡng: {levels["loudness_lufs"]} LUFS, '
+                                 f'{levels["true_peak_dbtp"]} dBTP.')
             media.ff('-ss',1,'-i',final,'-frames:v',1,destination/'cover.jpg')
             write(destination/'timeline.json', timeline)
             write(destination/'storyboard.json',story.model_dump())
@@ -393,6 +406,7 @@ def render(job, preview, voice_mode=None, reuse_voice_from=None):
                           video_codec='h264',audio_codec='aac',timing_source=timing,tts_rate=rate,
                           avatar=[c['id'] for c in pair],music=music.name if music else None,mode='preview' if preview else 'final')
             report.update(levels)
+            report['audio_mix'] = mix_report
             report['avatar_sources'] = [c.get('source','job') for c in pair]
             report['avatar_original_audio'] = {
                 clip['type']:dict(file=original.name,sha256=clip['sha256'],
@@ -409,7 +423,9 @@ def render(job, preview, voice_mode=None, reuse_voice_from=None):
                                              'vieneu_local_avatar_reference' if voice_mode == 'avatar' else 'edge_tts')
             if reuse_voice_from:
                 report['body_voice_reused_from'] = str(reuse_voice_from)
-            report['hook_window_ms'] = [offset,hook_end]
+            report['hook_window_ms'] = [offset,hook_end] if hook else None
+            if repeated_hook:
+                report['hook_suppressed_reason'] = 'repeats_dialogue'
             report['avatar_windows_ms'] = avatar_windows
             if voice_metrics:
                 report['body_voice_pacing'] = voice_metrics
@@ -542,6 +558,8 @@ def main(argv=None):
             if not Path('assets/tessdata/vie.traineddata').is_file():
                 raise ValueError('Thiếu dữ liệu Tesseract vie.traineddata.')
             print('OCR tiếng Việt sẵn sàng. Edge TTS được kiểm tra khi render.')
+            aligner = speech_timing.local_aligner(None, JOBS/'cache'/'whisper')
+            print('Whisper cục bộ:', 'sẵn sàng' if aligner else 'thiếu CLI hoặc mô hình trong .tools/whisper/')
             print('Avatar riêng theo job:',len(list(JOBS.glob('*/01_input/avatar/*.mp4'))),'clip')
             return 0
         if args.command=='prepare':
@@ -565,10 +583,8 @@ def main(argv=None):
             source = folder/'intro.mp4'
             if not source.is_file():
                 raise ValueError('Cần đặt intro.mp4 trong thư mục avatar của job.')
-            if not 0 <= args.at_ms < media.milliseconds(source):
-                raise ValueError('Mốc lấy khung hình nằm ngoài clip intro.')
             target = folder/'outro_start_frame.png'
-            media.ff('-ss',f'{args.at_ms/1000:.3f}','-i',source,'-frames:v',1,target)
+            media.extract_reference_frame(source,target,args.at_ms)
             print(target)
         elif args.command in ('import','sample'):
             story = sample_story() if args.command=='sample' else Storyboard.model_validate(read(args.file))

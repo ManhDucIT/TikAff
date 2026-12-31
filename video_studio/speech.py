@@ -11,6 +11,7 @@ from .inputs import read
 
 LEAD_MS = 90
 TAIL_MS = 100
+WHISPER_HOME = Path(__file__).resolve().parents[1]/'.tools'/'whisper'
 
 
 def syllable_count(text):
@@ -33,11 +34,13 @@ def speech_bounds(samples, rate):
     return runs[0]*window, min(len(samples), (runs[-1]+3)*window)
 
 
-def local_aligner(settings, cache):
+def local_aligner(settings, legacy_cache):
     if settings is None:
-        model = cache/'ggml-small-q5_1.bin'
-        executable = shutil.which('whisper-cli') or cache/'whisper-cli'
-        if not model.is_file() or not Path(executable).is_file():
+        model = next((folder/'ggml-small-q5_1.bin' for folder in (WHISPER_HOME,legacy_cache)
+                      if (folder/'ggml-small-q5_1.bin').is_file()),None)
+        candidates = (WHISPER_HOME/'whisper-cli', shutil.which('whisper-cli'), legacy_cache/'whisper-cli')
+        executable = next((path for path in candidates if path and Path(path).is_file()),None)
+        if model is None or executable is None:
             return None
         settings = dict(exe=str(executable), model=str(model), dtw='small')
     executable, model = (Path(settings[key]).expanduser().resolve() for key in ('exe','model'))
@@ -107,6 +110,24 @@ def bounded_rows(rows, start, end):
 
 def _normalized(token):
     return ''.join(c for c in unicodedata.normalize('NFD',token.casefold()) if c.isalnum()).replace('đ','d')
+
+
+def hook_repeats_dialogue(hook, *dialogue):
+    def words(text):
+        return [_normalized(word) for word in re.findall(r'[^\W_]+', text)]
+
+    hook_words = words(hook)
+    if not hook_words:
+        return False
+    for line in dialogue:
+        spoken = words(line)
+        if hook_words == spoken:
+            return True
+        if len(hook_words) >= 4:
+            blocks = SequenceMatcher(None, hook_words, spoken, autojunk=False).get_matching_blocks()
+            if sum(block.size for block in blocks) >= .8*len(hook_words) and max(block.size for block in blocks) >= 4:
+                return True
+    return False
 
 
 def outro_needs_listening(expected, recognized):

@@ -111,7 +111,15 @@ HF_HUB_OFFLINE=1 python main.py video render --product 1735932616222541542 --pre
 
 Tool lấy tiếng intro làm mẫu cho phần giữa. VieNeu tạo giọng tương tự, rồi FFmpeg chỉnh tốc độ mà giữ cao độ. Renderer cắt khoảng im lặng để nối cảnh bằng cùng mốc cho hình và tiếng. Outro phát đến hết đoạn clip đã duyệt. Tool kiểm tra trực tiếp tiếng trong bản ghép với file gốc trước khi xuất MP4. Khi có Whisper, phụ đề intro/outro lấy từ lời thực tế. Nếu Whisper nhận nhầm chữ, ghi lời chính xác vào `intro.txt` hoặc `outro.txt` để tool căn lại với audio.
 
-Cấu hình Whisper cục bộ cho `--voice avatar` bằng cách đặt `whisper-cli` trên `PATH` (hoặc trong `video_jobs/cache/whisper/`) và đặt mô hình đa ngôn ngữ `ggml-small-q5_1.bin` trong `video_jobs/cache/whisper/`. Có thể chỉ định đường dẫn riêng qua `"alignment":{"exe":"...","model":"...","dtw":"small"}` trong `voice.json`. Dùng `dtw` khớp loại mô hình, hoặc bỏ trường này để dùng mốc từ thông thường của Whisper. Model và clip được xử lý trên máy. Mốc Whisper dẫn phụ đề từ thực tế, phần chưa nhận đủ được nội suy từ các từ đã căn.
+Cài Whisper cục bộ cho `--voice avatar` một lần ở thư mục chung `.tools/whisper/` của dự án. Đặt bản chạy `whisper-cli` từ whisper.cpp ở đó hoặc trên `PATH`, rồi tải mô hình đa ngôn ngữ và kiểm tra:
+
+```bash
+mkdir -p .tools/whisper
+curl -fL https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-small-q5_1.bin -o .tools/whisper/ggml-small-q5_1.bin
+python main.py video doctor
+```
+
+Giữ thư mục này khi dọn các job cũ. Tool vẫn đọc vị trí cũ `video_jobs/cache/whisper/` nếu có. Có thể chỉ định đường dẫn riêng qua `"alignment":{"exe":"...","model":"...","dtw":"small"}` trong `voice.json`. Dùng `dtw` khớp loại mô hình, hoặc bỏ trường này để dùng mốc từ thông thường của Whisper. Model và clip được xử lý trên máy. Mốc Whisper dẫn phụ đề từ thực tế, phần chưa nhận đủ được nội suy từ các từ đã căn.
 
 Để ghi nhớ chế độ cho một sản phẩm, lưu `{"body_voice":"avatar"}` vào `video_jobs/<id>/voice.json`. Tham số `--voice` ghi đè cấu hình này cho lần chạy hiện tại.
 

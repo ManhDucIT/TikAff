@@ -2,10 +2,15 @@ import json
 import math
 import subprocess
 import re
+from pathlib import Path
+from tempfile import TemporaryDirectory
 
 W, H, FPS = 1080, 1920, 30
 AUDIO_RATE = 48000
 SAMPLES_PER_FRAME = AUDIO_RATE // FPS
+FINAL_LUFS = -14.0
+VOICE_LUFS = -14.5
+MUSIC_LUFS = -23.5
 
 
 def ff(*args, cwd=None):
@@ -21,16 +26,39 @@ def milliseconds(path):
     return round(float(probe(path)['format']['duration'])*1000)
 
 
-def measure_audio(path):
-    result = subprocess.run(['ffmpeg','-nostdin','-hide_banner','-i',str(path),
-                             '-af','ebur128=peak=true','-f','null','-'],
+def extract_reference_frame(source, target, at_ms):
+    info = probe(source)
+    video = next((stream for stream in info['streams'] if stream['codec_type'] == 'video'
+                  and not stream.get('disposition', {}).get('attached_pic')), None)
+    if video is None:
+        raise ValueError(f'{source.name} không có luồng hình ảnh.')
+    duration = video.get('duration')
+    if duration and duration != 'N/A':
+        start = float(video.get('start_time', 0)) - float(info['format'].get('start_time', 0))
+        end_ms = (start + float(duration))*1000
+    else:
+        end_ms = float(info['format']['duration'])*1000
+    if not 0 <= at_ms < end_ms:
+        raise ValueError(f'Mốc {at_ms} ms nằm ngoài luồng hình của {source.name}. Chọn mốc trước {end_ms:g} ms.')
+    with TemporaryDirectory(prefix='avatar-frame-',dir=target.parent) as temp:
+        staged = Path(temp)/target.name
+        ff('-ss',f'{at_ms/1000:.3f}','-i',source,'-map',f'0:{video["index"]}',
+           '-frames:v',1,'-update',1,staged)
+        if not staged.is_file() or staged.stat().st_size == 0:
+            raise ValueError(f'Không có frame ở mốc {at_ms} ms trong {source.name}. Thử mốc sớm hơn.')
+        staged.replace(target)
+
+
+def measure_audio(path, *, filters='anull'):
+    result = subprocess.run(['ffmpeg','-nostdin','-hide_banner','-i',str(path),'-map','0:a:0',
+                             '-af',f'{filters},ebur128=peak=true','-f','null','-'],
                             capture_output=True,text=True,check=True)
     summary = result.stderr.rsplit('Summary:',1)[-1]
     loudness = re.search(r'I:\s+(-?[\d.]+) LUFS',summary)
-    peak = re.search(r'Peak:\s+(-?[\d.]+) dBFS',summary)
+    peak = re.search(r'Peak:\s+(-inf|-?[\d.]+) dBFS',summary)
     if not loudness or not peak:
-        raise ValueError('Không đo được loudness hoặc peak của MP4.')
-    return dict(loudness_lufs=float(loudness[1]), true_peak_dbtp=float(peak[1]))
+        raise ValueError(f'Không đo được loudness hoặc peak của {path.name}.')
+    return dict(loudness_lufs=float(loudness[1]), true_peak_dbtp=None if peak[1]=='-inf' else float(peak[1]))
 
 
 def frames_for(ms):
@@ -130,21 +158,70 @@ def normalize_clip(source, target, frames, start_ms, duration_ms):
        '-frames:v',frames,'-c:v','libx264','-preset','veryfast','-crf',18,'-pix_fmt','yuv420p',target)
 
 
-def assemble(work, clips, audio, duration, subtitle, music, final):
+def prepare_mix(work, narration, dialogue_sections, music, duration):
+    voice = work/'voice-master.wav'
+    filters, pads = [], []
+    levels = {}
+    for section, start, frames in dialogue_sections:
+        a, b = start*SAMPLES_PER_FRAME, (start+frames)*SAMPLES_PER_FRAME
+        trim = f'atrim=start_sample={a}:end_sample={b}'
+        measured = measure_audio(narration, filters=f'{trim},apad=whole_dur=0.4')
+        if measured['true_peak_dbtp'] is None or measured['loudness_lufs'] <= -65:
+            raise ValueError(f'Không đủ tín hiệu giọng nói để cân âm đoạn {section}.')
+        gain = min(24, VOICE_LUFS-measured['loudness_lufs'])
+        levels[section] = dict(source_lufs=measured['loudness_lufs'], gain_db=round(gain,2))
+        pad = f'[{section}]'
+        filters.append(f'[0:a]{trim},asetpts=PTS-STARTPTS,volume={gain:.3f}dB{pad}')
+        pads.append(pad)
+    filters.append(''.join(pads)+f'concat=n={len(pads)}:v=0:a=1,'
+                   'alimiter=limit=0.72:attack=5:release=65:level=0:latency=1[voice]')
+    ff('-i',narration,'-filter_complex',';'.join(filters),'-map','[voice]','-c:a','pcm_f32le',voice)
+    report = dict(target_lufs=FINAL_LUFS, dialogue_sections=levels,
+                  dialogue_mix_lufs=measure_audio(voice)['loudness_lufs'])
+    if not music:
+        return voice, report
+
+    bed = work/'music-loop.wav'
+    ducked = work/'music-ducked.wav'
+    mix = work/'audio-mix.wav'
+    ff('-stream_loop','-1','-t',f'{duration:.6f}','-i',music,'-map','0:a:0',
+       '-ar',AUDIO_RATE,'-ac',2,'-c:a','pcm_f32le',bed)
+    music_levels = measure_audio(bed)
+    if music_levels['true_peak_dbtp'] is None or music_levels['loudness_lufs'] <= -65:
+        raise ValueError(f'Không đủ tín hiệu âm thanh trong nhạc nền {music.name}.')
+    gain = min(24, MUSIC_LUFS-music_levels['loudness_lufs'])
+    tail = min(.25,duration/2)
+    ff('-i',bed,'-i',voice,'-filter_complex',
+       f'[0:a]volume={gain:.3f}dB,afade=d={tail:.3f},'
+       f'afade=t=out:st={duration-tail:.6f}:d={tail:.3f}[bed];'
+       '[bed][1:a]sidechaincompress=threshold=0.035:ratio=2:attack=18:release=260:mix=0.40[duck]',
+       '-map','[duck]','-c:a','pcm_f32le',ducked)
+    ff('-i',voice,'-i',ducked,'-filter_complex','[0:a][1:a]amix=inputs=2:duration=first:normalize=0[mix]',
+       '-map','[mix]','-c:a','pcm_f32le',mix)
+    report['music_mix'] = dict(source_lufs=music_levels['loudness_lufs'], gain_db=round(gain,2),
+                               ducked_lufs=measure_audio(ducked)['loudness_lufs'])
+    return mix, report
+
+
+def mastering_filter(mix):
+    settings = f'loudnorm=I={FINAL_LUFS}:TP=-1.8:LRA=7'
+    result = subprocess.run(['ffmpeg','-nostdin','-hide_banner','-i',str(mix),
+                             '-af',f'{settings}:print_format=json','-f','null','-'],
+                            capture_output=True,text=True,check=True)
+    measured = json.loads(result.stderr[result.stderr.rfind('{'):result.stderr.rfind('}')+1])
+    stats = ':'.join(f'measured_{key}={measured["input_"+key]}'
+                     for key in ('i','tp','lra','thresh'))
+    return f'{settings}:{stats}:offset={measured["target_offset"]}:linear=true,aresample={AUDIO_RATE}'
+
+
+def assemble(work, clips, audio, duration, subtitle, music, final, dialogue_sections):
     with (work/'concat.txt').open('w',encoding='utf-8') as out:
         for clip in clips:
             out.write(f"file '{clip.name}'\n")
     ff('-f','concat','-safe',1,'-i','concat.txt','-c','copy','video.mp4',cwd=work)
-    filters = '[1:a]aresample=48000,aformat=channel_layouts=stereo,apad[n]'
-    inputs = ['-i','video.mp4','-i',str(audio)]
-    label = '[n]'
-    if music:
-        inputs.extend(['-stream_loop','-1','-i',str(music.resolve())])
-        filters += (';[n]asplit=2[voice][side];[2:a]aresample=48000,aformat=channel_layouts=stereo,'
-                    'volume=0.10[bed];[bed][side]sidechaincompress=threshold=0.02:ratio=6[duck];'
-                    '[voice][duck]amix=inputs=2:normalize=0[mix]')
-        label = '[mix]'
-    filters += f';{label}atrim=0:{duration:.6f},loudnorm=I=-16:TP=-1.8:LRA=7[a]'
-    ff(*inputs,'-filter_complex',filters,'-map','0:v:0','-map','[a]','-vf',f'ass={subtitle}',
+    mix, report = prepare_mix(work,audio,dialogue_sections,music,duration)
+    ff('-i','video.mp4','-i',mix,'-map','0:v:0','-map','1:a:0',
+       '-vf',f'ass={subtitle}','-af',mastering_filter(mix),
        '-c:v','libx264','-preset','veryfast','-crf',18,'-pix_fmt','yuv420p',
-       '-c:a','aac','-b:a','192k','-ar',48000,'-t',f'{duration:.6f}','-movflags','+faststart',final,cwd=work)
+       '-c:a','aac','-b:a','192k','-ar',AUDIO_RATE,'-t',f'{duration:.6f}','-movflags','+faststart',final,cwd=work)
+    return report

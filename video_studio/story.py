@@ -21,7 +21,10 @@ class Scene(Strict):
     evidence: list[Evidence] = Field(default_factory=list, max_length=6)
     motion: Literal['push_in', 'pull_out', 'pan_up', 'pan_down', 'pan_left', 'pan_right', 'split_screen', 'static'] = 'push_in'
     focus: tuple[float, float] = (.5, .5)
-    crops: list[tuple[float, float, float, float]] = Field(default_factory=list, max_length=2)
+    crops: list[tuple[float, float, float, float]] = Field(
+        default_factory=list, max_length=2,
+        description='Mỗi crop là [x_trái, y_trên, x_phải, y_dưới] với 0 ≤ trái < phải ≤ 1 và 0 ≤ trên < dưới ≤ 1.',
+    )
 
 
 class AvatarPrompt(Strict):
@@ -33,7 +36,7 @@ class AvatarPrompt(Strict):
 
 class Storyboard(Strict):
     product_id: str
-    hook: str = Field(min_length=1, max_length=100)
+    hook: str = Field(max_length=100)
     intro_speech: str = ''
     outro_speech: str = ''
     intro_video_prompt: AvatarPrompt | None = None
